@@ -3,6 +3,20 @@
  */
 
 import { clearAllMcpTokens } from "./mcpTokenStore";
+import {
+  clearActiveWorkerSession,
+  getActiveWorkerToken,
+  isSelectedWorker,
+  isWorkerNavigationPending,
+  isWorkerRouteInvalidated,
+  readWorkerSessions,
+  readWorkerStorage,
+  SELECTED_WORKER_KEY,
+  WORKER_URL_KEY,
+  writeWorkerSessions,
+} from "./workerSessions";
+
+const LEGACY_WORKER_DISCARDED_KEY = "litellm_legacy_worker_discarded";
 
 /**
  * Returns the cookie path for the UI.
@@ -24,7 +38,7 @@ function getUiCookiePath(): string {
 /**
  * Clears the token cookie from both root and /ui paths
  */
-export function clearTokenCookies() {
+export function clearTokenCookies(retainWorkerSession = false) {
   if (typeof window === "undefined" || typeof document === "undefined") {
     return;
   }
@@ -69,6 +83,7 @@ export function clearTokenCookies() {
     // sessionStorage may be unavailable
   }
 
+  if (!retainWorkerSession) clearActiveWorkerSession();
   clearAllMcpTokens();
 }
 
@@ -83,9 +98,18 @@ export function clearTokenCookies() {
  *     server-set HttpOnly cookie at path "/".
  *  2. Also store in sessionStorage as a secondary fallback.
  */
-export function storeLoginToken(token: string) {
+export function storeLoginToken(token: string, worker?: { id: string | null; url: string }) {
   if (typeof window === "undefined") return;
   if (!token || !token.trim()) return;
+  if (worker) {
+    if (worker.id && isSelectedWorker(worker.id, worker.url)) {
+      const sessions = readWorkerSessions();
+      sessions.set(worker.id, { url: worker.url, token });
+      writeWorkerSessions(sessions);
+    }
+    return;
+  }
+  discardLegacyWorkerSession();
 
   // 1. JS-accessible cookie at /ui — survives same-tab navigations and
   //    is readable by getCookie() via document.cookie.
@@ -105,6 +129,28 @@ export function storeLoginToken(token: string) {
   }
 }
 
+function discardLegacyWorkerSession(): boolean {
+  if (typeof window === "undefined") return false;
+  try {
+    const storage = window.localStorage;
+    if (storage.getItem(WORKER_URL_KEY) === null && storage.getItem(SELECTED_WORKER_KEY) === null) {
+      if (storage.getItem(LEGACY_WORKER_DISCARDED_KEY) && !sessionStorage.getItem(LEGACY_WORKER_DISCARDED_KEY)) {
+        sessionStorage.removeItem("token");
+        sessionStorage.setItem(LEGACY_WORKER_DISCARDED_KEY, "true");
+      }
+      return false;
+    }
+    clearTokenCookies(true);
+    storage.setItem(LEGACY_WORKER_DISCARDED_KEY, "true");
+    sessionStorage.setItem(LEGACY_WORKER_DISCARDED_KEY, "true");
+    storage.removeItem(WORKER_URL_KEY);
+    storage.removeItem(SELECTED_WORKER_KEY);
+    return true;
+  } catch {
+    return true;
+  }
+}
+
 /**
  * Reads a cookie value directly from document.cookie with no fallback.
  *
@@ -115,6 +161,12 @@ export function storeLoginToken(token: string) {
  * logout/login redirect.
  */
 export function getCookieFromDocument(name: string) {
+  if (typeof document === "undefined") return null;
+  if (name === "token" && discardLegacyWorkerSession()) return null;
+  return readDocumentCookie(name);
+}
+
+function readDocumentCookie(name: string) {
   if (typeof document === "undefined") return null;
   const row = document.cookie.split("; ").find((r) => r.startsWith(name + "="));
   if (!row) return null;
@@ -132,7 +184,13 @@ export function getCookieFromDocument(name: string) {
  * @returns The cookie value or null if not found
  */
 export function getCookie(name: string) {
-  const fromCookie = getCookieFromDocument(name);
+  if (name === "token" && isWorkerRouteInvalidated()) return null;
+  const discardedLegacySession = name === "token" && discardLegacyWorkerSession();
+  if (name === "token" && (isWorkerNavigationPending() || readWorkerStorage(WORKER_URL_KEY))) {
+    return getActiveWorkerToken();
+  }
+  if (discardedLegacySession) return null;
+  const fromCookie = readDocumentCookie(name);
   if (fromCookie !== null) return fromCookie;
   // Fallback to sessionStorage — covers the case where a reverse proxy
   // added HttpOnly to the server-set cookie, making it invisible to JS.

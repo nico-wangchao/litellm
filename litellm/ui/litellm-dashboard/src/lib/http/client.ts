@@ -9,6 +9,8 @@
  * header name, the logout side effect) is injected through createApiClient.
  */
 
+import { assertRequestAllowed } from "./runtime";
+
 export type HttpMethod = "GET" | "POST" | "PUT" | "DELETE" | "PATCH";
 
 export type QueryValue = string | number | boolean | null | undefined;
@@ -150,7 +152,6 @@ const appendQuery = (url: string, query: QueryParams | undefined): string => {
 
 export function createApiClient(config: ApiClientConfig): ApiClient {
   const { getBaseUrl, getAuthHeaderName, onError, fetchImpl } = config;
-  const doFetch: typeof fetch = (input, init) => (fetchImpl ?? fetch)(input, init);
 
   async function fetchChecked(method: HttpMethod, path: string, options: RequestOptions = {}): Promise<Response> {
     const { accessToken, body, rawBody, query, headers: extraHeaders, signal, credentials, redirect } = options;
@@ -176,7 +177,8 @@ export function createApiClient(config: ApiClientConfig): ApiClient {
       init.body = JSON.stringify(body);
     }
 
-    const response = await doFetch(url, init);
+    assertRequestAllowed();
+    const response = await (fetchImpl ?? fetch)(url, init);
 
     if (!response.ok) {
       const raw = await response.text();

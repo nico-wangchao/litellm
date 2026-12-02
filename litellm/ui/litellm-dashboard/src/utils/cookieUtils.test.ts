@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { describe, it, expect, beforeEach, vi } from "vitest";
-import { clearTokenCookies, getCookie, storeLoginToken } from "./cookieUtils";
+import { clearTokenCookies, getCookie, getCookieFromDocument, storeLoginToken } from "./cookieUtils";
 import { getToken, setToken } from "./mcpTokenStore";
 
 describe("cookieUtils", () => {
@@ -10,6 +10,7 @@ describe("cookieUtils", () => {
       document.cookie = c.replace(/^ +/, "").replace(/=.*/, "=;expires=" + new Date().toUTCString() + ";path=/");
     });
     sessionStorage.clear();
+    localStorage.clear();
 
     vi.spyOn(console, "log").mockImplementation(() => {});
   });
@@ -136,6 +137,27 @@ describe("cookieUtils", () => {
   });
 
   describe("storeLoginToken", () => {
+    it("does not expose a worker token in cookies or when a different worker is active", () => {
+      document.cookie = "token=control-plane-token; path=/";
+      sessionStorage.setItem("litellm_selected_worker_id", "a");
+      sessionStorage.setItem("litellm_worker_url", "https://a.example");
+      storeLoginToken("worker-a-token", { id: "a", url: "https://a.example" });
+      expect(getCookie("token")).toBe("worker-a-token");
+      expect(document.cookie).toBe("token=control-plane-token");
+
+      sessionStorage.setItem("litellm_worker_url", "https://b.example");
+      expect(getCookie("token")).toBeNull();
+    });
+
+    it("ignores a late login response for another worker registered at the same URL", () => {
+      const url = "https://worker.example";
+      sessionStorage.setItem("litellm_selected_worker_id", "b");
+      sessionStorage.setItem("litellm_worker_url", url);
+      storeLoginToken("worker-a-token", { id: "a", url });
+      expect(getCookie("token")).toBeNull();
+      expect(sessionStorage.getItem("litellm_worker_sessions")).toBeNull();
+    });
+
     it("should store the token in sessionStorage", () => {
       storeLoginToken("my-jwt-token");
       expect(sessionStorage.getItem("token")).toBe("my-jwt-token");
@@ -200,6 +222,38 @@ describe("cookieUtils", () => {
   });
 
   describe("getCookie", () => {
+    it("discards a legacy fallback in a second tab without clearing a new control-plane cookie", () => {
+      localStorage.setItem("litellm_worker_url", "https://legacy.example");
+      expect(getCookie("token")).toBeNull();
+
+      sessionStorage.clear();
+      sessionStorage.setItem("token", "legacy-worker-session");
+      document.cookie = "token=current-control-plane-session; path=/";
+
+      expect(getCookie("token")).toBe("current-control-plane-session");
+      expect(sessionStorage.getItem("token")).toBeNull();
+    });
+
+    it.each([getCookie, getCookieFromDocument])(
+      "discards legacy worker credentials before reading an unscoped token",
+      (readToken) => {
+        localStorage.setItem("litellm_selected_worker_id", "legacy");
+        localStorage.setItem("litellm_worker_url", "https://legacy.example");
+        document.cookie = "token=legacy-worker-session; path=/";
+        sessionStorage.setItem("token", "legacy-worker-session");
+        try {
+          expect(readToken("token")).toBeNull();
+          expect(document.cookie).not.toContain("token=");
+          expect(sessionStorage.getItem("token")).toBeNull();
+          expect(localStorage.getItem("litellm_selected_worker_id")).toBeNull();
+          expect(localStorage.getItem("litellm_worker_url")).toBeNull();
+        } finally {
+          localStorage.removeItem("litellm_selected_worker_id");
+          localStorage.removeItem("litellm_worker_url");
+        }
+      },
+    );
+
     it("should return cookie value when it exists", () => {
       document.cookie = "token=my-test-token; path=/";
       expect(getCookie("token")).toBe("my-test-token");
